@@ -11,4 +11,4 @@ I trained 3 models to do this.
 
 All the models are trained together, with `z` connecting the inferred dynamics to the forward and backward models.
 
-Just experimenting to see how well it works. Or if it does at
+Just experimenting to see how well it works. Or if it does at all.
