@@ -286,6 +286,53 @@ def rollout_rules_batch(
 
 
 # ---------------------------------------------------------------------------
+# Tail Trimming for Duplicate / Steady-State Frames
+# ---------------------------------------------------------------------------
+
+@torch.no_grad()
+def trim_steady_tails(
+    clips: torch.Tensor,
+    tol: float = 1e-3,
+    patience: int = 2,
+    min_frames: int = 3,
+) -> torch.Tensor:
+    """Compute effective frame length per trajectory, trimming duplicate tails.
+
+    When consecutive transitions stay below `tol` (mean abs pixel diff) for
+    `patience` steps in a row, stop right after the first steady frame so the
+    models still observe that the rule settled without wasting steps on repeats.
+    Periodic oscillators (e.g., period-2 blinkers) are NOT trimmed.
+
+    Args:
+        clips: [B, T_max + 1, 1, H, W]
+    Returns:
+        lengths: [B] long tensor in [min(min_frames, T_max+1), T_max+1]
+    """
+    B, Tp1 = clips.shape[0], clips.shape[1]
+    min_f = min(min_frames, Tp1)
+    if Tp1 <= min_f:
+        return torch.full((B,), Tp1, dtype=torch.long, device=clips.device)
+
+    diffs = (clips[:, 1:] - clips[:, :-1]).abs().mean(dim=(2, 3, 4))  # [B, T_max]
+    is_static = diffs < tol  # [B, T_max]
+
+    lengths = torch.full((B,), Tp1, dtype=torch.long, device=clips.device)
+    for b in range(B):
+        streak = 0
+        for t in range(Tp1 - 1):
+            if bool(is_static[b, t].item()):
+                streak += 1
+                if streak >= patience:
+                    # Keep up through the first static frame (t - patience + 2 frames)
+                    keep = max(min_f, t - patience + 2)
+                    lengths[b] = min(Tp1, keep)
+                    break
+            else:
+                streak = 0
+    return lengths
+
+
+# ---------------------------------------------------------------------------
 # Seed Generation & Rule Sampling / Filtering
 # ---------------------------------------------------------------------------
 
@@ -524,7 +571,10 @@ class RuleZoo:
         num_rules: int = 8,
         trajs_per_rule: int = 4,
         grid_size: int = 16,
-        T: int = 8,
+        T: Optional[int] = 8,
+        min_T: Optional[int] = None,
+        max_T: Optional[int] = None,
+        trim_tails: bool = True,
         split: str = "train",
         online_prob: float = 0.65,
         save_online: bool = True,
@@ -532,8 +582,16 @@ class RuleZoo:
     ) -> dict:
         """Sample a batch of trajectories grouped by rules.
 
+        If `min_T` and `max_T` are given, each trajectory picks a random target
+        horizon in `[min_T, max_T]`; otherwise every trajectory uses fixed `T`.
+        When `trim_tails=True`, duplicate steady-state tails are trimmed and
+        tracked via `lengths` and `trans_mask`.
+
         Returns a dict containing:
-            clips:      [B, T+1, 1, H, W]
+            clips:      [B, max_len, 1, H, W]
+            lengths:    [B] long — valid frame count per trajectory (<= max_len)
+            trans_mask: [B, max_len - 1] float — 1.0 for valid transitions
+            raw_T:      int — rolled-out horizon before tail trimming
             birth_op:   [B] long
             survive_op: [B] long
             thresholds: [B, 4] float (normalized [0, 1])
@@ -552,8 +610,29 @@ class RuleZoo:
             chosen_rules.extend([rule] * trajs_per_rule)
 
         B = len(chosen_rules)
+        if min_T is not None and max_T is not None:
+            lo = max(2, int(min_T))
+            hi = max(lo, int(max_T))
+            target_steps = [self.rng.randint(lo, hi) for _ in range(B)]
+            raw_T = max(target_steps)
+            target_frames = torch.tensor(
+                [s + 1 for s in target_steps], dtype=torch.long, device=device
+            )
+        else:
+            raw_T = int(T or 8)
+            target_frames = torch.full((B,), raw_T + 1, dtype=torch.long, device=device)
+
         g0 = sample_seed_grids(B, grid_size=grid_size, device=device)
-        clips = rollout_rules_batch(g0, chosen_rules, T=T)
+        clips = rollout_rules_batch(g0, chosen_rules, T=raw_T)
+
+        if trim_tails:
+            trimmed = trim_steady_tails(clips, tol=1e-3, patience=2, min_frames=3)
+            lengths = torch.minimum(trimmed, target_frames)
+        else:
+            lengths = target_frames
+
+        t_arange = torch.arange(raw_T, device=device).unsqueeze(0)  # [1, raw_T]
+        trans_mask = (t_arange < (lengths - 1).unsqueeze(1)).float()  # [B, raw_T]
 
         birth_op = torch.tensor([r.birth_op for r in chosen_rules], dtype=torch.long, device=device)
         survive_op = torch.tensor([r.survive_op for r in chosen_rules], dtype=torch.long, device=device)
@@ -564,6 +643,9 @@ class RuleZoo:
         )
         return {
             "clips": clips,
+            "lengths": lengths,
+            "trans_mask": trans_mask,
+            "raw_T": raw_T,
             "birth_op": birth_op,
             "survive_op": survive_op,
             "thresholds": thresholds,

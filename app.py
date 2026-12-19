@@ -218,7 +218,8 @@ def _status_markdown(extra: str = "") -> str:
         f"**Zoo:** `{len(TRAINER.zoo.train_rules)}` train / `{len(TRAINER.zoo.test_rules)}` held-out unseen",
         f"**Steps:** Stage 1 (`P+F`) = `{TRAINER.stage1_steps}` &nbsp;|&nbsp; "
         f"Stage 2 (`P_sym`) = `{TRAINER.stage2_steps}` &nbsp;|&nbsp; "
-        f"Stage 3 (`B`, `N={TRAINER.backward_N}`, `{TRAINER.last_stage3_mode}`) = `{TRAINER.stage3_steps}`",
+        f"Stage 3 (`B`, `N={TRAINER.backward_N}`, `{TRAINER.last_stage3_mode}`) = `{TRAINER.stage3_steps}` &nbsp;|&nbsp; "
+        f"**Traj:** `T={TRAINER.min_T}..{TRAINER.max_T}` (W=`{TRAINER.fwd_window}`, avg trimmed len=`{TRAINER.last_avg_trimmed_len:.1f}`)",
         f"**Held-Out Metrics:** Forward MSE = `{ev_test['rollout_mse']:.4f}` &nbsp;|&nbsp; "
         f"`P_sym` Birth Acc = `{ev_test['birth_acc'] * 100:.1f}%` &nbsp;|&nbsp; "
         f"Survive Acc = `{ev_test['survive_acc'] * 100:.1f}%` &nbsp;|&nbsp; "
@@ -243,30 +244,35 @@ def _refresh_lab(extra: str = ""):
 # Tab 1 Callbacks
 # ---------------------------------------------------------------------------
 
-def cb_run_stage1(steps: int, online_prob: float, progress=gr.Progress()):
+def cb_run_stage1(steps: int, online_prob: float, min_T: int, max_T: int, fwd_window: int, progress=gr.Progress()):
     stats = TRAINER.train_stage1(
         steps=int(steps),
+        min_T=int(min_T),
+        max_T=int(max_T),
+        fwd_window=int(fwd_window),
         online_prob=float(online_prob),
         progress_cb=lambda frac, msg: progress(frac, desc=msg),
     )
     msg = (
         f"Stage 1 finished (+{int(steps)} steps, total {stats['steps_done']}): "
-        f"MSE={stats['rollout_mse']:.4f}, KL={stats['kl']:.2f}, Cons={stats['consistency']:.4f}"
+        f"MSE={stats['rollout_mse']:.4f}, KL={stats['kl']:.2f}, AvgTrimLen={stats['avg_trimmed_len']:.1f}"
     )
     return _refresh_lab(msg)
 
 
-def cb_run_stage2(steps: int, detach_p: bool, online_prob: float, progress=gr.Progress()):
+def cb_run_stage2(steps: int, detach_p: bool, online_prob: float, min_T: int, max_T: int, progress=gr.Progress()):
     stats = TRAINER.train_stage2(
         steps=int(steps),
         detach_p=bool(detach_p),
+        min_T=int(min_T),
+        max_T=int(max_T),
         online_prob=float(online_prob),
         progress_cb=lambda frac, msg: progress(frac, desc=msg),
     )
     msg = (
         f"Stage 2 [{stats['mode']}] finished (+{int(steps)} steps, total {stats['steps_done']}): "
         f"BirthAcc={stats['birth_acc']*100:.1f}%, SurvAcc={stats['survive_acc']*100:.1f}%, "
-        f"ThreshMAE={stats['thresh_mae']:.3f}"
+        f"ThreshMAE={stats['thresh_mae']:.3f}, AvgTrimLen={stats['avg_trimmed_len']:.1f}"
     )
     return _refresh_lab(msg)
 
@@ -278,12 +284,16 @@ def cb_run_stage3(
     sparsity_w: float,
     div_w: float,
     online_prob: float,
+    min_T: int,
+    max_T: int,
     progress=gr.Progress(),
 ):
     stats = TRAINER.train_stage3(
         steps=int(steps),
         backward_N=int(backward_N),
         loss_mode=str(loss_mode),
+        min_T=int(min_T),
+        max_T=int(max_T),
         sparsity_weight=float(sparsity_w),
         div_weight=float(div_w),
         online_prob=float(online_prob),
@@ -291,7 +301,8 @@ def cb_run_stage3(
     )
     msg = (
         f"Stage 3 [{stats['mode']}, N={stats['backward_N']}] finished (+{int(steps)} steps): "
-        f"Loss={stats['total_loss']:.4f}, CycleMSE={stats['cycle_mse']:.4f}, SupMSE={stats['sup_mse']:.4f}"
+        f"Loss={stats['total_loss']:.4f}, CycleMSE={stats['cycle_mse']:.4f}, "
+        f"SupMSE={stats['sup_mse']:.4f}, AvgTrimLen={stats['avg_trimmed_len']:.1f}"
     )
     return _refresh_lab(msg)
 
@@ -507,6 +518,11 @@ def build_app() -> gr.Blocks:
                         btn_s3 = gr.Button("Run Stage 3 (B)", variant="primary")
 
                 with gr.Row():
+                    min_T_sl = gr.Slider(4, 100, value=10, step=2, label="Min Trajectory T (tails auto-trimmed)")
+                    max_T_sl = gr.Slider(10, 200, value=100, step=10, label="Max Trajectory T")
+                    fwd_win_sl = gr.Slider(2, 16, value=8, step=1, label="F BPTT Window W (random start)")
+
+                with gr.Row():
                     eval_split = gr.Radio(["test", "train"], value="test", label="Visual Split")
                     btn_eval = gr.Button("Refresh Visuals")
                     btn_save = gr.Button("Save Checkpoint")
@@ -605,11 +621,11 @@ def build_app() -> gr.Blocks:
                 scrub_slider.change(cb_scrub_step, [scrub_slider, history_state], [scrub_img])
 
         # Wire Tab 1 Events (after rule_dropdown exists so zoo updates propagate!)
-        btn_s1.click(cb_run_stage1, [s1_steps, online_prob], [status_box, bwd_plot, fwd_plot, rule_dropdown])
-        btn_s2.click(cb_run_stage2, [s2_steps, s2_detach, online_prob], [status_box, bwd_plot, fwd_plot, rule_dropdown])
+        btn_s1.click(cb_run_stage1, [s1_steps, online_prob, min_T_sl, max_T_sl, fwd_win_sl], [status_box, bwd_plot, fwd_plot, rule_dropdown])
+        btn_s2.click(cb_run_stage2, [s2_steps, s2_detach, online_prob, min_T_sl, max_T_sl], [status_box, bwd_plot, fwd_plot, rule_dropdown])
         btn_s3.click(
             cb_run_stage3,
-            [s3_steps, s3_N, s3_mode, s3_sparse, s3_div, online_prob],
+            [s3_steps, s3_N, s3_mode, s3_sparse, s3_div, online_prob, min_T_sl, max_T_sl],
             [status_box, bwd_plot, fwd_plot, rule_dropdown],
         )
         btn_eval.click(cb_eval_lab, [eval_split], [status_box, bwd_plot, fwd_plot, rule_dropdown])

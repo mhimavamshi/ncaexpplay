@@ -51,12 +51,20 @@ class SandboxTrainer:
         self,
         device: Optional[torch.device] = None,
         T: int = 8,
+        min_T: int = 10,
+        max_T: int = 100,
+        fwd_window: int = 8,
+        p_max_T: int = 32,
         backward_N: int = 4,
         grid_size: int = 16,
     ):
         self.device = device or pick_device()
         self.T = T
-        self.backward_N = max(1, min(T, backward_N))
+        self.min_T = max(2, int(min_T))
+        self.max_T = max(self.min_T, int(max_T))
+        self.fwd_window = max(2, int(fwd_window))
+        self.p_max_T = max(4, int(p_max_T))
+        self.backward_N = max(1, min(self.min_T, int(backward_N)))
         self.grid_size = grid_size
 
         self.zoo = RuleZoo()
@@ -66,11 +74,59 @@ class SandboxTrainer:
         self.stage2_steps = 0
         self.stage3_steps = 0
         self.last_stage3_mode = "cycle"
+        self.last_avg_trimmed_len = 0.0
         self.history: Dict[str, List[float]] = {
             "s1_mse": [],
             "s2_acc": [],
             "s3_loss": [],
         }
+
+    # -----------------------------------------------------------------------
+    # Variable-Length Sub-Window Helpers (keeps BPTT fast & VRAM bounded)
+    # -----------------------------------------------------------------------
+    def _slice_for_p(
+        self, clips: torch.Tensor, lengths: torch.Tensor, max_frames: Optional[int] = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Extract a random valid contiguous sub-clip per row (up to `max_frames`)."""
+        B, Tp1, C, H, W = clips.shape
+        cap = min(Tp1, int(max_frames or self.p_max_T))
+        sub = torch.zeros(B, cap, C, H, W, dtype=clips.dtype, device=clips.device)
+        sub_len = torch.minimum(lengths, torch.full_like(lengths, cap))
+
+        for b in range(B):
+            L = int(lengths[b].item())
+            if L <= cap:
+                sub[b, :L] = clips[b, :L]
+            else:
+                start = int(torch.randint(0, L - cap + 1, (1,)).item())
+                sub[b] = clips[b, start:start + cap]
+
+        t_arange = torch.arange(cap - 1, device=clips.device).unsqueeze(0)
+        sub_mask = (t_arange < (sub_len - 1).unsqueeze(1)).float()  # [B, cap - 1]
+        return sub, sub_mask
+
+    def _sample_fwd_window(
+        self, clips: torch.Tensor, lengths: torch.Tensor, window: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pick a random starting frame G_s anywhere along each long trajectory.
+
+        Returns:
+            win_clips: [B, window + 1, 1, H, W]
+            win_mask:  [B, window, 1, 1, 1] float mask for valid future steps
+        """
+        B, Tp1, C, H, W = clips.shape
+        W_steps = max(1, min(int(window), Tp1 - 1))
+        win = torch.zeros(B, W_steps + 1, C, H, W, dtype=clips.dtype, device=clips.device)
+        mask = torch.zeros(B, W_steps, 1, 1, 1, dtype=clips.dtype, device=clips.device)
+
+        for b in range(B):
+            L = int(lengths[b].item())
+            valid_steps = min(W_steps, max(1, L - 1))
+            max_start = max(0, (L - 1) - valid_steps)
+            s = int(torch.randint(0, max_start + 1, (1,)).item()) if max_start > 0 else 0
+            win[b, :valid_steps + 1] = clips[b, s:s + valid_steps + 1]
+            mask[b, :valid_steps] = 1.0
+        return win, mask
 
     def _build_models(self) -> None:
         self.P = PhysicsProposer(z_dim=Z_DIM).to(self.device)
@@ -102,41 +158,62 @@ class SandboxTrainer:
         return self.device.type.upper()
 
     # -----------------------------------------------------------------------
-    # Stage 1: Train P + F (Forward World Model)
+    # Stage 1: Train P + F (Forward World Model on variable-length trajectories)
     # -----------------------------------------------------------------------
     def train_stage1(
         self,
         steps: int = 300,
         num_rules: int = 8,
         trajs_per_rule: int = 4,
+        min_T: Optional[int] = None,
+        max_T: Optional[int] = None,
+        fwd_window: Optional[int] = None,
         kl_weight: float = 1e-3,
         cons_weight: float = 0.05,
         online_prob: float = 0.65,
         progress_cb: Optional[Callable[[float, str], None]] = None,
     ) -> dict:
+        if min_T is not None:
+            self.min_T = max(2, int(min_T))
+        if max_T is not None:
+            self.max_T = max(self.min_T, int(max_T))
+        if fwd_window is not None:
+            self.fwd_window = max(2, int(fwd_window))
+
         self.P.train()
         self.F.train()
 
-        mse_vals, kl_vals, cons_vals = [], [], []
+        mse_vals, kl_vals, cons_vals, len_vals = [], [], [], []
         for s in range(1, steps + 1):
             batch = self.zoo.sample_batch(
                 num_rules=num_rules,
                 trajs_per_rule=trajs_per_rule,
                 grid_size=self.grid_size,
-                T=self.T,
+                min_T=self.min_T,
+                max_T=self.max_T,
+                trim_tails=True,
                 split="train",
                 online_prob=online_prob,
                 save_online=(s % 25 == 0),
                 device=self.device,
             )
-            clips = batch["clips"]  # [B, T+1, 1, H, W]
+            clips = batch["clips"]
+            lengths = batch["lengths"]
+
+            # P sees a masked variable-length slice (never padded/duplicate tail frames)
+            p_clips, p_mask = self._slice_for_p(clips, lengths, self.p_max_T)
+            # F trains on a short truncated window starting anywhere along the trajectory
+            win_clips, win_mask = self._sample_fwd_window(clips, lengths, self.fwd_window)
+            W_steps = win_clips.shape[1] - 1
 
             self.opt_s1.zero_grad(set_to_none=True)
-            z, mu, log_var = self.P(clips)
-            pred_clips = self.F.rollout(clips[:, 0], z, steps=self.T)
+            z, mu, log_var = self.P(p_clips, trans_mask=p_mask)
+            pred_win = self.F.rollout(win_clips[:, 0], z, steps=W_steps)
 
-            # Rollout MSE across all future steps G_1..G_T
-            rollout_mse = F.mse_loss(pred_clips[:, 1:], clips[:, 1:])
+            # Masked rollout MSE across the truncated window G_{s+1}..G_{s+W}
+            sq_err = (pred_win[:, 1:] - win_clips[:, 1:]).pow(2) * win_mask
+            denom = (win_mask.sum() * sq_err.shape[2] * sq_err.shape[3] * sq_err.shape[4]).clamp(min=1.0)
+            rollout_mse = sq_err.sum() / denom
 
             # Gentle KL regularization toward N(0, I)
             kl = -0.5 * (1.0 + log_var - mu.pow(2) - log_var.exp()).sum(dim=-1).mean()
@@ -157,21 +234,24 @@ class SandboxTrainer:
             mse_vals.append(rollout_mse.item())
             kl_vals.append(kl.item())
             cons_vals.append(cons.item())
+            len_vals.append(lengths.float().mean().item())
 
             if progress_cb and (s % max(1, steps // 20) == 0 or s == steps):
                 progress_cb(
                     s / steps,
-                    f"Stage 1 step {s}/{steps} | MSE={rollout_mse.item():.4f} | KL={kl.item():.2f}",
+                    f"Stage 1 step {s}/{steps} | MSE={rollout_mse.item():.4f} | AvgLen={len_vals[-1]:.1f}",
                 )
 
         self.zoo.save()
         avg_mse = float(np.mean(mse_vals[-40:]))
+        self.last_avg_trimmed_len = float(np.mean(len_vals[-40:]))
         self.history["s1_mse"].append(avg_mse)
         return {
             "steps_done": self.stage1_steps,
             "rollout_mse": avg_mse,
             "kl": float(np.mean(kl_vals[-40:])),
             "consistency": float(np.mean(cons_vals[-40:])),
+            "avg_trimmed_len": self.last_avg_trimmed_len,
         }
 
     # -----------------------------------------------------------------------
@@ -183,9 +263,16 @@ class SandboxTrainer:
         detach_p: bool = True,
         num_rules: int = 12,
         trajs_per_rule: int = 2,
+        min_T: Optional[int] = None,
+        max_T: Optional[int] = None,
         online_prob: float = 0.65,
         progress_cb: Optional[Callable[[float, str], None]] = None,
     ) -> dict:
+        if min_T is not None:
+            self.min_T = max(2, int(min_T))
+        if max_T is not None:
+            self.max_T = max(self.min_T, int(max_T))
+
         self.P_sym.train()
         if detach_p:
             self.P.eval()
@@ -194,19 +281,23 @@ class SandboxTrainer:
             self.P.train()
             opt = self.opt_s2_joint
 
-        loss_vals, b_accs, s_accs, t_maes = [], [], [], []
+        loss_vals, b_accs, s_accs, t_maes, len_vals = [], [], [], [], []
         for s in range(1, steps + 1):
             batch = self.zoo.sample_batch(
                 num_rules=num_rules,
                 trajs_per_rule=trajs_per_rule,
                 grid_size=self.grid_size,
-                T=self.T,
+                min_T=self.min_T,
+                max_T=self.max_T,
+                trim_tails=True,
                 split="train",
                 online_prob=online_prob,
                 save_online=False,
                 device=self.device,
             )
             clips = batch["clips"]
+            lengths = batch["lengths"]
+            p_clips, p_mask = self._slice_for_p(clips, lengths, self.p_max_T)
             b_true = batch["birth_op"]
             s_true = batch["survive_op"]
             t_true = batch["thresholds"]
@@ -214,10 +305,10 @@ class SandboxTrainer:
             opt.zero_grad(set_to_none=True)
             if detach_p:
                 with torch.no_grad():
-                    mu, _ = self.P.encode(clips)
+                    mu, _ = self.P.encode(p_clips, trans_mask=p_mask)
                 z = mu
             else:
-                z, mu, _ = self.P(clips)
+                z, mu, _ = self.P(p_clips, trans_mask=p_mask)
 
             b_logits, s_logits, t_pred = self.P_sym(z)
             loss_b = F.cross_entropy(b_logits, b_true)
@@ -238,6 +329,7 @@ class SandboxTrainer:
             b_accs.append((b_logits.argmax(-1) == b_true).float().mean().item())
             s_accs.append((s_logits.argmax(-1) == s_true).float().mean().item())
             t_maes.append((t_pred - t_true).abs().mean().item())
+            len_vals.append(lengths.float().mean().item())
 
             if progress_cb and (s % max(1, steps // 20) == 0 or s == steps):
                 acc = 0.5 * (b_accs[-1] + s_accs[-1])
@@ -247,6 +339,7 @@ class SandboxTrainer:
                 )
 
         avg_acc = 0.5 * (float(np.mean(b_accs[-30:])) + float(np.mean(s_accs[-30:])))
+        self.last_avg_trimmed_len = float(np.mean(len_vals[-30:]))
         self.history["s2_acc"].append(avg_acc)
         return {
             "steps_done": self.stage2_steps,
@@ -255,10 +348,11 @@ class SandboxTrainer:
             "birth_acc": float(np.mean(b_accs[-30:])),
             "survive_acc": float(np.mean(s_accs[-30:])),
             "thresh_mae": float(np.mean(t_maes[-30:])),
+            "avg_trimmed_len": self.last_avg_trimmed_len,
         }
 
     # -----------------------------------------------------------------------
-    # Stage 3: Train B (Fixed N-Step Backward Inverter)
+    # Stage 3: Train B (Fixed N-Step Backward Inverter on full trimmed horizon)
     # -----------------------------------------------------------------------
     def train_stage3(
         self,
@@ -267,14 +361,20 @@ class SandboxTrainer:
         loss_mode: str = "cycle",
         num_rules: int = 8,
         trajs_per_rule: int = 4,
+        min_T: Optional[int] = None,
+        max_T: Optional[int] = None,
         sparsity_weight: float = 0.02,
         div_weight: float = 0.05,
         div_margin: float = 0.08,
         online_prob: float = 0.65,
         progress_cb: Optional[Callable[[float, str], None]] = None,
     ) -> dict:
+        if min_T is not None:
+            self.min_T = max(2, int(min_T))
+        if max_T is not None:
+            self.max_T = max(self.min_T, int(max_T))
         if backward_N is not None:
-            self.backward_N = max(1, min(self.T, int(backward_N)))
+            self.backward_N = max(1, min(self.max_T, int(backward_N)))
         N = self.backward_N
         self.last_stage3_mode = loss_mode
 
@@ -282,32 +382,52 @@ class SandboxTrainer:
         self.F.eval()
         self.B.train()
 
-        tot_vals, cyc_vals, sup_vals, div_vals = [], [], [], []
+        tot_vals, cyc_vals, sup_vals, div_vals, len_vals = [], [], [], [], []
         for s in range(1, steps + 1):
             batch = self.zoo.sample_batch(
                 num_rules=num_rules,
                 trajs_per_rule=trajs_per_rule,
                 grid_size=self.grid_size,
-                T=self.T,
+                min_T=max(self.min_T, N),
+                max_T=max(self.max_T, N),
+                trim_tails=True,
                 split="train",
                 online_prob=online_prob,
                 save_online=False,
                 device=self.device,
             )
-            clips = batch["clips"]  # [B, T+1, 1, H, W]
+            clips = batch["clips"]
+            lengths = batch["lengths"]
             B_size = clips.shape[0]
 
+            p_clips, p_mask = self._slice_for_p(clips, lengths, self.p_max_T)
             with torch.no_grad():
-                z, _ = self.P.encode(clips)
+                z, _ = self.P.encode(p_clips, trans_mask=p_mask)
 
-            # Pick a random target step t in [N, T] per sample
-            t_idx = torch.randint(N, self.T + 1, (B_size,), device=self.device)
-            p_idx = t_idx - N
+            # Pick a random valid target step t in [N, lengths[b] - 1] (late-stage patterns included!)
+            t_idx = torch.zeros(B_size, dtype=torch.long, device=self.device)
+            p_idx = torch.zeros(B_size, dtype=torch.long, device=self.device)
+            valid_mask = torch.ones(B_size, 1, 1, 1, device=self.device)
+            for b in range(B_size):
+                last = int(lengths[b].item()) - 1
+                if last >= N:
+                    t_b = int(torch.randint(N, last + 1, (1,)).item())
+                    t_idx[b] = t_b
+                    p_idx[b] = t_b - N
+                else:
+                    # Trimmed super early (< N steps); skip from loss weighting
+                    t_idx[b] = max(1, last)
+                    p_idx[b] = 0
+                    valid_mask[b] = 0.0
+
+            if valid_mask.sum().item() == 0:
+                continue
+
             row_idx = torch.arange(B_size, device=self.device)
-
             target = clips[row_idx, t_idx]  # [B, 1, H, W]
             true_past = clips[row_idx, p_idx]  # [B, 1, H, W]
-            is_g0 = (p_idx == 0).float().view(B_size, 1, 1, 1)
+            is_g0 = ((p_idx == 0).float().view(B_size, 1, 1, 1)) * valid_mask
+            w_norm = valid_mask.sum() * target.shape[-2] * target.shape[-1]
 
             eps1 = torch.randn_like(target)
             pred_past1 = self.B(target, eps1, z)
@@ -315,20 +435,20 @@ class SandboxTrainer:
             self.opt_s3.zero_grad(set_to_none=True)
 
             if loss_mode == "supervised":
-                sup_loss = F.mse_loss(pred_past1, true_past)
+                sup_loss = ((pred_past1 - true_past).pow(2) * valid_mask).sum() / w_norm
                 cyc_loss = torch.tensor(0.0, device=self.device)
                 div_loss = torch.tensor(0.0, device=self.device)
                 loss = sup_loss
             else:
-                # Cycle-consistency: roll F forward N steps (hidden channels start at 0)
+                # Cycle-consistency: roll F forward N steps
                 replay1 = self.F.rollout(pred_past1, z, steps=N)[:, -1]
-                cyc_loss = F.mse_loss(replay1, target)
+                cyc_loss = ((replay1 - target).pow(2) * valid_mask).sum() / w_norm
 
                 # Diversity across a second eps draw (bounded hinge avoids exploding junk)
                 eps2 = torch.randn_like(target)
                 pred_past2 = self.B(target, eps2, z)
                 pair_dist = (pred_past1 - pred_past2).abs().mean(dim=(1, 2, 3))
-                div_loss = F.relu(div_margin - pair_dist).mean()
+                div_loss = (F.relu(div_margin - pair_dist) * valid_mask.view(B_size)).sum() / valid_mask.sum()
 
                 # Apply L1 sparsity ONLY when predicting G_0 (intermediate states aren't sparse dots)
                 if is_g0.sum() > 0:
@@ -339,10 +459,10 @@ class SandboxTrainer:
                     sparse_loss = torch.tensor(0.0, device=self.device)
 
                 if loss_mode == "hybrid":
-                    sup_loss = F.mse_loss(pred_past1, true_past)
+                    sup_loss = ((pred_past1 - true_past).pow(2) * valid_mask).sum() / w_norm
                     loss = cyc_loss + 0.25 * sup_loss + sparsity_weight * sparse_loss + div_weight * div_loss
                 else:  # "cycle"
-                    sup_loss = F.mse_loss(pred_past1.detach(), true_past)
+                    sup_loss = ((pred_past1.detach() - true_past).pow(2) * valid_mask).sum() / w_norm
                     loss = cyc_loss + sparsity_weight * sparse_loss + div_weight * div_loss
 
             loss.backward()
@@ -354,23 +474,26 @@ class SandboxTrainer:
             cyc_vals.append(cyc_loss.item())
             sup_vals.append(sup_loss.item())
             div_vals.append(div_loss.item())
+            len_vals.append(lengths.float().mean().item())
 
             if progress_cb and (s % max(1, steps // 20) == 0 or s == steps):
                 progress_cb(
                     s / steps,
-                    f"Stage 3 ({loss_mode}, N={N}) step {s}/{steps} | Loss={loss.item():.4f} | Cyc={cyc_vals[-1]:.4f}",
+                    f"Stage 3 ({loss_mode}, N={N}) step {s}/{steps} | Loss={loss.item():.4f} | AvgLen={len_vals[-1]:.1f}",
                 )
 
-        avg_loss = float(np.mean(tot_vals[-30:]))
+        avg_loss = float(np.mean(tot_vals[-30:])) if tot_vals else 0.0
+        self.last_avg_trimmed_len = float(np.mean(len_vals[-30:])) if len_vals else 0.0
         self.history["s3_loss"].append(avg_loss)
         return {
             "steps_done": self.stage3_steps,
             "mode": loss_mode,
             "backward_N": N,
             "total_loss": avg_loss,
-            "cycle_mse": float(np.mean(cyc_vals[-30:])),
-            "sup_mse": float(np.mean(sup_vals[-30:])),
-            "div_loss": float(np.mean(div_vals[-30:])),
+            "cycle_mse": float(np.mean(cyc_vals[-30:])) if cyc_vals else 0.0,
+            "sup_mse": float(np.mean(sup_vals[-30:])) if sup_vals else 0.0,
+            "div_loss": float(np.mean(div_vals[-30:])) if div_vals else 0.0,
+            "avg_trimmed_len": self.last_avg_trimmed_len,
         }
 
     # -----------------------------------------------------------------------
@@ -603,6 +726,10 @@ class SandboxTrainer:
             "stage2_steps": self.stage2_steps,
             "stage3_steps": self.stage3_steps,
             "backward_N": self.backward_N,
+            "min_T": self.min_T,
+            "max_T": self.max_T,
+            "fwd_window": self.fwd_window,
+            "last_avg_trimmed_len": self.last_avg_trimmed_len,
             "last_stage3_mode": self.last_stage3_mode,
             "history": self.history,
         }
@@ -626,9 +753,13 @@ class SandboxTrainer:
         self.stage2_steps = int(payload.get("stage2_steps", 0))
         self.stage3_steps = int(payload.get("stage3_steps", 0))
         self.backward_N = int(payload.get("backward_N", self.backward_N))
+        self.min_T = int(payload.get("min_T", self.min_T))
+        self.max_T = int(payload.get("max_T", self.max_T))
+        self.fwd_window = int(payload.get("fwd_window", self.fwd_window))
+        self.last_avg_trimmed_len = float(payload.get("last_avg_trimmed_len", 0.0))
         self.last_stage3_mode = str(payload.get("last_stage3_mode", "cycle"))
         self.history = payload.get("history", self.history)
         return (
             f"Loaded {path.name} — S1: {self.stage1_steps}, S2: {self.stage2_steps}, "
-            f"S3: {self.stage3_steps} (N={self.backward_N}, {self.last_stage3_mode})."
+            f"S3: {self.stage3_steps} (T={self.min_T}..{self.max_T}, W={self.fwd_window}, N={self.backward_N}, {self.last_stage3_mode})."
         )

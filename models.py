@@ -19,7 +19,7 @@ Models:
 
 from __future__ import annotations
 
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -79,8 +79,16 @@ class PhysicsProposer(nn.Module):
         self.fc_mu = nn.Linear(64, z_dim)
         self.fc_logvar = nn.Linear(64, z_dim)
 
-    def encode(self, clip: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Return (mu, log_var) for clip [B, T+1, 1, H, W]."""
+    def encode(
+        self, clip: torch.Tensor, trans_mask: Optional[torch.Tensor] = None
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return (mu, log_var) for clip [B, T+1, 1, H, W].
+
+        Args:
+            clip:       [B, T+1, 1, H, W]
+            trans_mask: optional [B, T] float mask (1.0 for valid transitions,
+                        0.0 for padded / trimmed tail frames).
+        """
         B, Tp1, C, H, W = clip.shape
         T = Tp1 - 1
         g_prev = clip[:, :-1]          # [B, T, 1, H, W]
@@ -92,8 +100,18 @@ class PhysicsProposer(nn.Module):
         h = F.silu(self.norm2(self.conv2(h)))
         h = F.silu(self.conv3(h))  # [B*T, 2C, H, W]
 
-        h_avg = self.pool(h).flatten(1).view(B, T, -1).mean(dim=1)
-        h_max = h.amax(dim=(-2, -1)).view(B, T, -1).mean(dim=1)
+        avg_seq = self.pool(h).flatten(1).view(B, T, -1)
+        max_seq = h.amax(dim=(-2, -1)).view(B, T, -1)
+
+        if trans_mask is not None:
+            m = trans_mask.to(avg_seq.dtype).unsqueeze(-1)  # [B, T, 1]
+            denom = m.sum(dim=1).clamp(min=1.0)
+            h_avg = (avg_seq * m).sum(dim=1) / denom
+            h_max = (max_seq * m).sum(dim=1) / denom
+        else:
+            h_avg = avg_seq.mean(dim=1)
+            h_max = max_seq.mean(dim=1)
+
         stats = self.mlp(torch.cat([h_avg, h_max], dim=-1))
 
         mu = self.fc_mu(stats)
@@ -106,8 +124,10 @@ class PhysicsProposer(nn.Module):
             return mu + std * torch.randn_like(std)
         return mu
 
-    def forward(self, clip: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        mu, log_var = self.encode(clip)
+    def forward(
+        self, clip: torch.Tensor, trans_mask: Optional[torch.Tensor] = None
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        mu, log_var = self.encode(clip, trans_mask=trans_mask)
         z = self.reparameterize(mu, log_var)
         return z, mu, log_var
 
